@@ -1,30 +1,28 @@
-"""调用美团官方 meituan-travel Skill CLI 查询酒旅信息。"""
+"""调用美团酒旅开放接口查询酒旅信息。
 
-import json
+Token 只从本地 .env 读取，不写入仓库。
+注：官方 CLI 的 axios 请求与当前接口存在兼容问题（返回 400），
+这里改用 requests 直接调用同一接口，已实测可返回真实数据。
+"""
+
 import os
-import shutil
-import subprocess
-import tempfile
-from pathlib import Path
 
+import requests
 from dotenv import load_dotenv
+
+API_URL = "https://mcp-open-cater.meituan.com/v1/api/voyage/openapi/query"
 
 
 class MeituanTravelAgent:
-    """通过官方 CLI 查询机票与酒店；Token 只从本地 .env 读取。"""
+    """通过美团酒旅开放接口查询酒店、机票、火车票、景点与行程。"""
+
+    def __init__(self, api_key: str | None = None) -> None:
+        load_dotenv(override=True)
+        self.token = (api_key or os.getenv("MEITUAN_TRAVEL_TOKEN", "")).strip()
 
     def search(self, request: dict) -> str:
-        load_dotenv()
-        token = os.getenv("MEITUAN_TRAVEL_TOKEN", "").strip()
-        if not token:
+        if not self.token:
             raise ValueError("未读取到 MEITUAN_TRAVEL_TOKEN，请检查项目根目录 .env。")
-
-        executable = shutil.which("mttravel") or shutil.which("mttravel.cmd")
-        if not executable:
-            raise RuntimeError(
-                "没有找到 mttravel 命令。请先安装美团旅行助手 CLI："
-                "npm install --global @meituan-travel/travel-cli"
-            )
 
         origin = request.get("origin", "")
         destination = request["destination"]
@@ -37,37 +35,33 @@ class MeituanTravelAgent:
             "请返回真实可查的价格和对应来源链接；不提供的信息请明确说明。"
         )
 
-        # CLI 按官方 Skill 约定从 ~/.config/meituan-travel/config.json 读取 Token。
-        # 临时 HOME 使 Token 不落入仓库，也不覆盖用户已有 CLI 配置。
-        with tempfile.TemporaryDirectory(prefix="tripmate-meituan-") as temp_home:
-            config_dir = Path(temp_home) / ".config" / "meituan-travel"
-            config_dir.mkdir(parents=True)
-            (config_dir / "config.json").write_text(
-                json.dumps({"key": token}, ensure_ascii=False), encoding="utf-8"
+        try:
+            response = requests.post(
+                API_URL,
+                headers={"Authorization": self.token, "Content-Type": "application/json"},
+                json={"city": destination, "query": query},
+                timeout=120,
             )
-            env = os.environ.copy()
-            env["HOME"] = temp_home
-            env["USERPROFILE"] = temp_home
-            try:
-                result = subprocess.run(
-                    [executable, destination, query],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=150,
-                    env=env,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError("美团酒旅查询超过 150 秒，请稍后重试。") from exc
-            except OSError as exc:
-                raise RuntimeError(f"无法启动美团旅行助手 CLI：{exc}") from exc
+            response.raise_for_status()
+        except requests.Timeout as exc:
+            raise RuntimeError("美团酒旅查询超时，请稍后重试。") from exc
+        except requests.RequestException as exc:
+            raise RuntimeError(f"无法连接美团接口：{exc}") from exc
 
-        output = (result.stdout or "").strip()
-        if result.returncode != 0:
-            detail = (result.stderr or output or "CLI 未提供错误详情").strip()
-            raise RuntimeError(f"美团酒旅查询失败：{detail[:1200]}")
-        if not output:
-            raise RuntimeError("美团酒旅工具运行成功，但没有返回结果。")
-        return output
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise RuntimeError("美团接口返回的不是有效 JSON。") from exc
+
+        # 接口成功标志：result == SUCCESS
+        if str(payload.get("result", "")).upper() != "SUCCESS":
+            msg = payload.get("msg") or payload.get("data") or "未知错误"
+            raise RuntimeError(f"美团酒旅查询失败：{str(msg)[:500]}")
+
+        data = str(payload.get("data", "")).strip()
+        if not data:
+            raise RuntimeError("美团接口运行成功，但没有返回结果。")
+
+        # 清理可能的 XML 标签并去掉末尾的提示尾巴
+        data = data.replace("<answer>", "").replace("</answer>", "").strip()
+        return data

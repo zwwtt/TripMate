@@ -30,6 +30,7 @@ with st.container(border=True):
     budget = c4.number_input("人均预算（元）", min_value=0, value=5000, step=500)
     preference = st.text_input("旅行偏好", placeholder="例如：自然风光、慢节奏、亲子游")
     special = st.text_area("特殊要求", placeholder="例如：希望住在交通方便的地方，避免早起", height=100)
+    search_route = st.checkbox("调用高德地图查询出发地到目的地的真实路线")
     search_meituan = st.checkbox("同时查询美团机票与酒店价格（可能需要约 1–2 分钟）")
     submitted = st.button("✨ 生成我的旅行计划", type="primary", use_container_width=True)
 
@@ -50,8 +51,9 @@ if submitted:
             st.markdown(f"**📝 特殊要求：** {request['special'] or '暂无'}")
 
         try:
-            with st.spinner("工作流运行中：预算 → 规划 → 审查 → 评价…"):
-                result = run_trip_workflow(request, search_meituan=search_meituan)
+            with st.spinner("工作流运行中：预算 → 规划 → 审查 → 评价 → 工具调用…"):
+                result = run_trip_workflow(request, search_meituan=search_meituan,
+                                           search_route=search_route)
         except Exception as error:
             st.error(f"行程生成失败：{type(error).__name__}: {error}")
             st.stop()
@@ -70,6 +72,7 @@ if submitted:
             st.markdown("#### 🧭 规划 Agent 初稿")
             st.markdown(result["draft"] if result["draft"] else "（规划 Agent 返回了空内容。）")
             st.markdown("#### ✅ 审查 Agent 优化结果")
+            st.caption(f"审查模型：{result.get('review_model', 'DeepSeek')}")
             st.markdown(result["final"] if result["final"] else "（审查 Agent 返回了空内容。）")
             st.markdown("#### 🧪 工作流评价")
             evaluation = result["evaluation"]
@@ -80,6 +83,12 @@ if submitted:
             with st.expander("查看任务交接记录"):
                 for handoff in result["handoff"]:
                     st.write(f"→ {handoff}")
+            if search_route:
+                st.markdown("#### 🚗 高德地图路线查询")
+                if result["route_result"]:
+                    st.markdown(result["route_result"])
+                elif result["route_error"]:
+                    st.error(f"路线查询未完成：{result['route_error']}")
             if search_meituan:
                 st.markdown("#### 🏨 美团机酒价格查询")
                 if result["meituan_result"]:

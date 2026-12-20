@@ -3,7 +3,17 @@
 from budget_agent import BudgetAgent
 from planner_agent import TripPlannerAgent
 from review_agent import ItineraryReviewAgent
+from review_agent_openai import ItineraryReviewAgentOpenAI
 from meituan_agent import MeituanTravelAgent
+from amap_agent import AmapRouteAgent
+
+
+def run_review(request: dict, budget: dict, draft: str) -> tuple[str, str]:
+    """用第二个大模型审查；失败时自动降级回 DeepSeek，保证流程不中断。"""
+    try:
+        return ItineraryReviewAgentOpenAI().review(request, budget, draft), "第二个大模型"
+    except Exception:
+        return ItineraryReviewAgent().review(request, budget, draft), "DeepSeek（降级）"
 
 
 def evaluate_itinerary(request: dict, text: str) -> dict:
@@ -20,11 +30,12 @@ def evaluate_itinerary(request: dict, text: str) -> dict:
             "passed": passed, "total": len(checks)}
 
 
-def run_trip_workflow(request: dict, search_meituan: bool = False) -> dict:
+def run_trip_workflow(request: dict, search_meituan: bool = False,
+                      search_route: bool = False) -> dict:
     """编排 Agent 和工具，保留各阶段输出供 UI 展示和评价。"""
     budget = BudgetAgent().estimate(request)  # 本地工具调用
     draft = TripPlannerAgent().plan(request, budget)
-    final = ItineraryReviewAgent().review(request, budget, draft)
+    final, review_model = run_review(request, budget, draft)
     evaluation = evaluate_itinerary(request, final)
     meituan_result = None
     meituan_error = None
@@ -33,7 +44,20 @@ def run_trip_workflow(request: dict, search_meituan: bool = False) -> dict:
             meituan_result = MeituanTravelAgent().search(request)
         except Exception as error:
             meituan_error = f"{type(error).__name__}: {error}"
+    route_result = None
+    route_error = None
+    if search_route:
+        try:
+            route_result = AmapRouteAgent().search(request)
+        except Exception as error:
+            route_error = f"{type(error).__name__}: {error}"
+    handoff = ["预算估算 → 规划 Agent", f"规划初稿 → 审查 Agent（{review_model}）", "优化结果 → 评价器"]
+    if search_route:
+        handoff.append("高德地图 Agent → 路线查询工具调用")
+    if search_meituan:
+        handoff.append("美团旅行 Agent → 机酒价格工具调用")
     return {"budget": budget, "draft": draft, "final": final,
-            "evaluation": evaluation,
+            "evaluation": evaluation, "review_model": review_model,
             "meituan_result": meituan_result, "meituan_error": meituan_error,
-            "handoff": ["预算估算 → 规划 Agent", "规划初稿 → 审查 Agent", "优化结果 → 评价器"]}
+            "route_result": route_result, "route_error": route_error,
+            "handoff": handoff}

@@ -13,7 +13,7 @@ class TripPlannerAgent:
     MODEL = "deepseek-flash"
 
     def __init__(self) -> None:
-        load_dotenv()
+        load_dotenv(override=True)
         self.api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
 
     def plan(self, request: dict, budget_plan: dict | None = None) -> str:
