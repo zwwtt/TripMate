@@ -1,6 +1,8 @@
 """DeepSeek 驱动的旅行规划 Agent。"""
 
+import json
 import os
+from budget_agent import budget_scope
 
 import requests
 from dotenv import load_dotenv
@@ -13,10 +15,11 @@ class TripPlannerAgent:
     MODEL = "deepseek-flash"
 
     def __init__(self) -> None:
-        load_dotenv(override=True)
+        load_dotenv()
         self.api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
 
-    def plan(self, request: dict, budget_plan: dict | None = None) -> str:
+    def plan(self, request: dict, budget_plan: dict | None = None, *,
+             requirements=None, previous=None, issues=None) -> str:
         if not self.api_key or self.api_key == "请替换为你的DeepSeek_API_Key":
             raise ValueError("没有读取到 DeepSeek API Key。请检查项目根目录的 .env 文件。")
 
@@ -28,10 +31,32 @@ class TripPlannerAgent:
             f"目的地：{request['destination']}\n"
             f"天数：{request['days']} 天\n"
             f"人数：{request['people']} 人\n"
-            f"人均预算：{request['budget']} 元\n"
+            f"偏好往返方式：{request.get('round_trip_mode', '未指定')}。据此安排首尾日衔接，自驾考虑停车及休息，不限制市内交通方式。"
+            f"预算范围：{budget_scope(request)}，市内交通始终计入。以此范围为准，预算表注明范围。"
+            "若包含往返交通费，单列并计入总额，可调整分类比例；无可靠报价时注明预留金额或待核实，不能按零元处理。"
+            "若不包含，往返交通费仅在预算表外说明。\n"
+            f"全程人均预算：{request['budget']} 元，全团总预算：{request['budget'] * request['people']} 元。初稿和修订均以此为准，忽略与此冲突的审核意见。\n"
             f"旅行偏好：{request['preference'] or '未指定'}\n"
             f"特殊要求：{request['special'] or '无'}"
         )
+        prompt += (
+            f"\n出发城市：{request.get('origin') or '未指定'}，"
+            f"日期：{request.get('start_date') or '未指定'} 至 {request.get('end_date') or '未指定'}。"
+            "\n请在行程结尾仅列一次全团预算拆分表，注明人均和全团总额。请附上优化说明，解释路线和预算取舍。以原始表单为准，明确标注冲突或假设。"
+        )
+        if requirements:
+            prompt += "\n需求及参考数据：" + json.dumps(requirements, ensure_ascii=False)
+            if "天气" in requirements:
+                prompt += (
+                    "\n仅使用所附预报，对应当地日期、城市及天数。预报缺失的日期或其他城市不得推测天气。"
+                    "雷暴、大风或降水概率≥60%时优先将户外活动与天气合适的日期调换，"
+                    "保留固定预约、交通和用户限制；不能调换则提供具体的室内备选。"
+                    "高温避开午后户外。按日说明调整原因，结合温度、紫外线及日出日落给出"
+                    "穿衣、携带物品和适合拍照的时段，不要把预报当成确定事实。"
+                )
+        if previous and issues:
+            prompt += "\n根据以下意见修订上一版，保留合理安排，输出完整行程并说明调整。"
+            prompt += "\n上一版：" + previous + "\n审查意见：" + json.dumps(issues, ensure_ascii=False)
         if budget_plan:
             prompt += "\n预算拆分参考（全团）：" + "、".join(
                 f"{name}约{amount}元"

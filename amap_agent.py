@@ -1,157 +1,213 @@
-"""高德地图 Web 服务 Agent：地理编码 + 路径规划，输出中文交通建议。"""
+"""从定稿中提取站点，用高德 Web 服务查询相邻站点之间的路线。"""
 
+import math
 import os
+import time
+from functools import lru_cache
 
 import requests
-from dotenv import load_dotenv
+from pathlib import Path
+from dotenv import dotenv_values
+from travel_config import windows_user_value
 
-AMAP_BASE = "https://restapi.amap.com/v3"
+from review_agent import QwenAgent, valid_list
 
 
-class AmapRouteAgent:
-    """通过高德开放平台 Web 服务 API 查询真实路线数据。
+MODES = {"驾车": "driving", "步行": "walking", "公交": "transit/integrated"}
 
-    Token 只从本地 .env 的 AMAP_API_KEY 读取，不写入仓库。
-    """
 
-    # 路径规划方式 -> (接口路径, 说明)
-    MODES = {
-        "driving": ("/direction/driving", "驾车"),
-        "walking": ("/direction/walking", "步行"),
-        "transit": ("/direction/transit/integrated", "公交/地铁"),
-    }
+class StopExtractor(QwenAgent):
+    def extract(self, request, final):
+        data = self._ask("路线提取", """
+从最终行程按天提取明确出现的、可在地图搜索的地点，按实际游览顺序排列。
+格式 {"days":[{"day":1,"city":"大理市","stops":["大理古城","崇圣寺三塔"]}]}。
+city 填当地行政城市名，不带省名。只处理目的地市内交通，不含跨城航班或火车。
+不补充虚构站点，不使用酒店、午餐等泛称。每一天都要返回，跨城市游览或
+无法确定城市时 stops 返回空数组。""",
+                         {"目的地": request["destination"], "天数": request["days"], "行程": final})
+        days = data.get("days")
+        if not isinstance(days, list) or len(days) != request["days"]:
+            raise RuntimeError("提取的路线天数与表单不一致。")
+        for number, day in enumerate(days, 1):
+            if (not isinstance(day, dict) or day.get("day") != number
+                    or not isinstance(day.get("city"), str) or not valid_list(day.get("stops"))):
+                raise RuntimeError("智谱GLM返回的站点格式不完整。")
+        return days
 
-    def __init__(self, api_key: str | None = None) -> None:
-        load_dotenv(override=True)
-        self.api_key = (api_key or os.getenv("AMAP_API_KEY", "")).strip()
 
-    def _require_key(self) -> None:
-        if not self.api_key:
-            raise ValueError("未读取到 AMAP_API_KEY，请检查项目根目录 .env 文件。")
+class Amap:
+    def __init__(self, key, mode):
+        self.key = key
+        self.mode = mode
+        self.choices = {}
+        self.last = 0
+        self.stop_reason = ""
+        self.locate = lru_cache(maxsize=256)(self._locate)
+        self.route = lru_cache(maxsize=256)(self._route)
 
-    def _get(self, path: str, params: dict) -> dict:
-        """调用高德接口并做统一错误检查。"""
-        self._require_key()
-        payload = {"key": self.api_key, "output": "json"}
-        payload.update(params)
+    def get(self, path, **params):
+        if self.stop_reason:
+            return {}
+        time.sleep(max(0, self.last + 0.55 - time.monotonic()))
+        self.last = time.monotonic()
         try:
-            response = requests.get(AMAP_BASE + path, params=payload, timeout=30)
+            response = requests.get("https://restapi.amap.com/v3/" + path,
+                                    params=dict(params, key=self.key), timeout=10)
             response.raise_for_status()
-        except requests.Timeout as exc:
-            raise RuntimeError("高德接口请求超时，请稍后重试。") from exc
-        except requests.RequestException as exc:
-            raise RuntimeError(f"无法连接高德接口：{exc}") from exc
-
-        try:
             data = response.json()
-        except ValueError as exc:
-            raise RuntimeError("高德接口返回的不是有效 JSON。") from exc
-
+            if not isinstance(data, dict):
+                raise ValueError
+        except (requests.RequestException, ValueError):
+            # 请求 URL 含密钥，不能把原始异常展示给用户。
+            self.stop_reason = "高德连接失败或响应异常，已暂停后续查询。"
+            return {}
         if str(data.get("status")) != "1":
-            info = data.get("info", "未知错误")
-            raise RuntimeError(f"高德接口返回错误：{info}")
+            code = str(data.get("infocode", ""))
+            if code.startswith("100") or code.startswith("400"):
+                self.stop_reason = f"高德服务错误 {code[:5]}，请检查 Web 服务 Key、权限与配额。"
+            return {}
         return data
 
-    def geocode(self, address: str, city: str = "") -> dict:
-        """把地址文字转成经纬度。返回 {"location": "经度,纬度", "formatted": 标准地址}。"""
-        params = {"address": address}
-        if city:
-            params["city"] = city
-        data = self._get("/geocode/geo", params)
-        geocodes = data.get("geocodes") or []
-        if not geocodes:
-            raise RuntimeError(f"高德没有找到地址“{address}”，请检查地名是否准确。")
-        first = geocodes[0]
-        return {
-            "location": first.get("location", ""),
-            "formatted": first.get("formatted_address", address),
-        }
+    def _locate(self, city, name):
+        data = self.get("place/text", city=city, citylimit="true", keywords=name, offset=15)
+        options = {}
+        for poi in data.get("pois") or []:
+            point = self._point(poi)
+            if point and point[0]:
+                area = " ".join(str(poi.get(k) or "") for k in ("adname", "address")).strip()
+                options[point] = (area, str(poi.get("type") or ""))
+        self.choices[city, name] = [(point, info[0]) for point, info in options.items()]
 
-    def query_route(self, origin: str, destination: str, mode: str = "driving",
-                    city: str = "") -> str:
-        """查询两点之间的路线，返回中文可读的多行说明。"""
-        if mode not in self.MODES:
-            raise ValueError(f"不支持的交通方式：{mode}，可选：{', '.join(self.MODES)}")
+        return next(iter(options), None)
 
-        path, mode_name = self.MODES[mode]
-        start = self.geocode(origin, city)
-        end = self.geocode(destination, city)
-        if not start["location"] or not end["location"]:
-            raise RuntimeError("起点或终点的坐标解析失败，无法规划路线。")
+    @staticmethod
+    def _point(poi):
+        location = poi.get("location")
+        if not isinstance(location, str):
+            return None
+        try:
+            x, y = map(float, location.split(","))
+            if -180 <= x <= 180 and -90 <= y <= 90:
+                return poi["name"], f"{x:.6f},{y:.6f}"
+        except ValueError:
+            pass
+        return None
 
-        params = {
-            "origin": start["location"],
-            "destination": end["location"],
-        }
-        if mode == "transit" and city:
-            params["city"] = city
-        data = self._get(path, params)
+    def _route(self, city, origin, destination, mode=None):
+        mode = mode or self.mode
+        params = {"origin": origin, "destination": destination}
+        if mode == "公交":
+            params.update(city=city, cityd=city)
+        data = self.get("direction/" + MODES[mode], **params)
+        field = "transits" if mode == "公交" else "paths"
+        try:
+            path = data["route"][field][0]
+            distance, duration = int(path["distance"]), int(path["duration"])
+            if distance >= 0 and duration >= 0:
+                return distance, duration
+        except (IndexError, KeyError, TypeError, ValueError):
+            pass
+        return None
 
-        lines = [
-            f"**{mode_name}路线：{start['formatted']} → {end['formatted']}**",
-            "",
-        ]
+    def faster_order(self, city, points, original):
+        """固定首尾，用直线距离挑一个少折返候选，再用道路耗时验证。"""
+        coords = [tuple(map(float, p[1].split(","))) for p in points]
+        scale = math.cos(math.radians(coords[0][1]))
 
-        if mode in ("driving", "walking"):
-            paths = (data.get("route") or {}).get("paths") or []
-            if not paths:
-                raise RuntimeError("高德没有返回可用的路线。")
-            best = paths[0]
-            distance_km = round(int(best.get("distance", 0)) / 1000, 1)
-            minutes = round(int(best.get("duration", 0)) / 60)
-            tolls = best.get("tolls", "0")
-            lines.append(f"- 全程约 **{distance_km} 公里**，预计 **{minutes} 分钟**")
-            if mode == "driving" and tolls and tolls != "0":
-                lines.append(f"- 过路费约 **{tolls} 元**（仅供参考）")
-            steps = best.get("steps") or []
-            if steps:
-                lines.append("- 主要路段：")
-                for step in steps[:5]:
-                    instruction = step.get("instruction", "").strip()
-                    if instruction:
-                        lines.append(f"  - {instruction}")
-        else:  # transit
-            transits = (data.get("route") or {}).get("transits") or []
-            if not transits:
-                raise RuntimeError("高德没有返回可用的公交/地铁路线。")
-            best = transits[0]
-            distance_km = round(int(best.get("distance", 0)) / 1000, 1)
-            minutes = round(int(best.get("duration", 0)) / 60)
-            cost = best.get("cost", "")
-            lines.append(f"- 全程约 **{distance_km} 公里**，预计 **{minutes} 分钟**")
-            if cost:
-                lines.append(f"- 参考票价约 **{cost} 元**")
-            for segment in best.get("segments") or []:
-                buslines = (segment.get("bus") or {}).get("buslines") or []
-                for line in buslines[:2]:
-                    name = line.get("name", "")
-                    if name:
-                        lines.append(f"- 乘坐：**{name}**")
+        def length(order):
+            return sum(math.hypot((coords[a][0]-coords[b][0])*scale, coords[a][1]-coords[b][1])
+                       for a, b in zip(order, order[1:]))
 
-        lines.append("")
-        lines.append("> 数据来源：高德地图 Web 服务 API，实际路线与耗时以出行时为准。")
-        return "\n".join(lines)
+        order = list(range(len(points)))
+        candidates = [order[:i] + order[i:j+1][::-1] + order[j+1:]
+                      for i in range(1, len(order)-2) for j in range(i+1, len(order)-1)]
+        best = min([order] + candidates, key=length)
+        if best == order:
+            return ""
+        total = 0
+        for a, b in zip(best, best[1:]):
+            leg = self.route(city, points[a][1], points[b][1])
+            if not leg:
+                return ""
+            total += leg[1]
+        saved = (original-total)//60
+        if saved > 0:
+            return " → ".join(points[i][0] for i in best) + f"（预计节省 {saved} 分钟）"
+        return ""
 
-    def search(self, request: dict) -> str:
-        """工作流集成入口：根据需求查询出发地到目的地的路线。"""
-        destination = request.get("destination", "").strip()
-        origin = request.get("origin", "").strip()
-        if not destination:
-            raise ValueError("需求里没有目的地，无法查询路线。")
-        if not origin:
-            # 没填出发城市时，查目的地市内一条示意路线（目的地 -> 目的地本身无意义）
-            raise ValueError("未填写出发城市，请填写“出发城市”后再查询路线。")
+    def plan_day(self, day, selected=None, modes=None):
+        city = day["city"].strip()
+        names = day["stops"]
+        rows, meters, seconds, count = [], 0, 0, 0
+        points = selected if selected is not None else [
+            self.locate(city, n) if city and len(names) >= 2 else None for n in names]
+        choices = day.get("choices", {n: self.choices.get((city, n), []) for n in names})
+        modes = modes or [self.mode] * (len(points)-1)
+        legs = []
+        for i, (a, b) in enumerate(zip(points, points[1:])):
+            result = None
+            row = {"起点": a[0] if a else names[i], "终点": b[0] if b else names[i+1],
+                   "距离": "—", "预计用时": "—", "状态": ""}
+            if not a or not b:
+                row["状态"] = "；".join(n + ("待确认" if choices[n] else "未找到")
+                                        for n, pt in zip(names[i:i+2], (a, b)) if not pt)
+            if a and b:
+                if (day.get("legs") and day["modes"][i] == modes[i]
+                        and day["points"][i:i+2] == [a,b] and day["legs"][i]):
+                    result = day["legs"][i]
+                else:
+                    result = self.route(city, a[1], b[1], modes[i])
+                row["状态"] = "无可用路线"
+                if result:
+                    m, s = result
+                    meters += m
+                    seconds += s
+                    count += 1
+                    row.update(距离=f"{m/1000:.2f} km", 预计用时=f"{math.ceil(s/60)} 分钟", 状态=modes[i])
+            legs.append(result)
+            rows.append(row)
+        suggestion = ""
+        if 4 <= len(points) <= 12 and count == len(rows) and self.mode != "公交" and set(modes) == {self.mode}:
+            suggestion = self.faster_order(city, points, seconds)
+        return {"day": day["day"], "city": city, "rows": rows, "count": count,
+                "modes": modes, "legs": legs, "suggestion": suggestion, "choices": choices, "points": points, "stops": names,
+                "km": meters/1000, "minutes": math.ceil(seconds/60)}
 
-        parts = [f"### 🚗 高德路线查询（{origin} → {destination}）", ""]
-        errors = []
-        for mode in ("driving", "transit", "walking"):
-            try:
-                parts.append(self.query_route(origin, destination, mode=mode, city=""))
-                parts.append("")
-            except Exception as error:  # 单一方式失败不影响其他方式
-                errors.append(f"{self.MODES[mode][1]}：{type(error).__name__}: {error}")
-        if errors:
-            parts.append("⚠️ 部分交通方式查询失败：")
-            for item in errors:
-                parts.append(f"- {item}")
-        return "\n".join(parts).strip()
+
+def amap_key():
+    env_file = Path(__file__).resolve().with_name(".env")
+    # 兼容 AMAP_API_KEY（旧版）和 AMAP_KEY（队友迭代版）两种变量名
+    key = os.getenv("AMAP_KEY", "").strip() or os.getenv("AMAP_API_KEY", "").strip()
+    if not key:
+        config = dotenv_values(env_file, encoding="utf-8-sig")
+        key = ((config.get("AMAP_KEY") or config.get("AMAP_API_KEY") or "").strip()
+               or windows_user_value("AMAP_KEY") or windows_user_value("AMAP_API_KEY"))
+    return key
+
+
+def recalculate(day, mode, selected, modes=None):
+    client = Amap(amap_key(), mode)
+    updated = client.plan_day(day, selected, modes)
+    return updated, client.stop_reason
+
+
+def plan_routes(request, final, mode):
+    key = amap_key()
+    if not key:
+        return [], "未读取到 AMAP_KEY，请检查环境变量或项目根目录 .env。"
+    if not key.isascii() or not key.isalnum():
+        return [], "AMAP_KEY 格式异常，请检查是否包含空格、中文引号或其他符号。"
+    client = Amap(key, mode)
+    results = []
+    try:
+        for day in StopExtractor().extract(request, final):
+            result = client.plan_day(day)
+            if client.stop_reason:
+                return results, client.stop_reason
+            results.append(result)
+    except RuntimeError as exc:
+        return results, str(exc)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return results, "路线数据格式异常，请核对地点后重试。"
+    return results, ""
+

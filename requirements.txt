@@ -1,3 +1,5 @@
-streamlit
+streamlit>=1.37
 requests
 python-dotenv
+pydeck>=0.8
+markdown-it-py>=2.2
