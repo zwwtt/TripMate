@@ -17,6 +17,7 @@ class TripPlannerAgent:
     def __init__(self) -> None:
         load_dotenv()
         self.api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+        self.model = os.getenv("DEEPSEEK_MODEL", self.MODEL).strip()
 
     def plan(self, request: dict, budget_plan: dict | None = None, *,
              requirements=None, previous=None, issues=None) -> str:
@@ -67,7 +68,7 @@ class TripPlannerAgent:
                 self.API_URL,
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 json={
-                    "model": self.MODEL,
+                    "model": self.model,
                     "thinking": {"type": "disabled"},
                     "messages": [
                         {"role": "system", "content": "你是 TripMate 的旅行规划 Agent。请用简体中文回答，结构清晰且信息具体。"},
