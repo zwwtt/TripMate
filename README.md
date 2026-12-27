@@ -77,3 +77,11 @@ python .workbuddy/skills/tripmate/scripts/selfcheck.py
 - `test_*.py`：32 个自验证单元测试
 - `.workbuddy/skills/tripmate/`：WorkBuddy 技能包
 - `.env.example`：环境变量模板
+
+### 本地模型配置与安全
+
+复制 `.env.example` 为 `.env`，填写自己的 `DEEPSEEK_API_KEY` 和 `REVIEW_API_KEY`。不要将密钥写入源码、截图或提交到 Git。模型名可通过 `DEEPSEEK_MODEL`、`REVIEW_MODEL` 配置。
+
+运行 `python check_models.py` 检查配置是否存在。运行 `python check_models.py --live` 会向两个模型服务发送简短请求，可能产生费用。成功后用 `streamlit run app.py` 启动工作台。模型连通性检查不覆盖高德、美团等外部服务，也不保证完整行程生成成功。
+
+如果密钥曾发到聊天、日志或公开仓库，请立即在服务商控制台撤销并重新生成。
